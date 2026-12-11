@@ -1,0 +1,105 @@
+
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import App from './App';
+
+/* ============================================================
+   Smart Tholi PRO — Database layer
+   Priority: 1) Supabase (real, multi-device)  2) localStorage (fallback)
+   Set in Netlify/Vercel Env Vars:
+     VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY
+   Then run supabase/schema.sql once in Supabase SQL Editor.
+   ============================================================ */
+const SB_URL = (import.meta as any).env?.VITE_SUPABASE_URL || '';
+const SB_KEY = (import.meta as any).env?.VITE_SUPABASE_ANON_KEY || '';
+const USE_SB = Boolean(SB_URL && SB_KEY);
+const DB_KEY = 'smart-tholi-db-v1';
+const IDEM_KEY = 'smart-tholi-idem-v1';
+const uid = () => 'rec-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 9);
+
+function localDB(): Record<string, any[]> {
+  try { return JSON.parse(localStorage.getItem(DB_KEY) || '{}') || {}; } catch { return {}; }
+}
+function localWrite(db: any) { try { localStorage.setItem(DB_KEY, JSON.stringify(db)); } catch {} }
+function localIdem(): Record<string, any> {
+  try { return JSON.parse(localStorage.getItem(IDEM_KEY) || '{}') || {}; } catch { return {}; }
+}
+async function sbReq(path: string, method: string, body?: any) {
+  const r = await fetch(`${SB_URL}/rest/v1/${path}`, {
+    method,
+    headers: { apikey: SB_KEY, Authorization: `Bearer ${SB_KEY}`, 'Content-Type': 'application/json', Prefer: 'return=representation' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!r.ok) throw new Error('supabase ' + r.status);
+  const t = await r.text(); return t ? JSON.parse(t) : null;
+}
+async function sbHandle(action: string, args: any) {
+  if (action === 'records.list') {
+    const rows = await sbReq(`app_records?collection=eq.${encodeURIComponent(args.collection)}&select=*&order=created_at.asc`, 'GET');
+    return { records: (rows || []).map((r: any) => ({ id: r.id, value: r.value })) };
+  }
+  if (action === 'records.create') {
+    if (args.idempotency_key) {
+      const found = await sbReq(`app_records?idempotency_key=eq.${encodeURIComponent(args.idempotency_key)}&select=*`, 'GET');
+      if (found?.length) return { id: found[0].id, value: found[0].value };
+    }
+    const id = args.id || uid();
+    const rows = await sbReq('app_records', 'POST', [{ id, collection: args.collection, value: args.value || {}, idempotency_key: args.idempotency_key || null }]);
+    const row = rows?.[0] || { id, value: args.value };
+    return { id: row.id, value: row.value };
+  }
+  if (action === 'records.replace' || action === 'records.put') {
+    const rows = await sbReq(`app_records?id=eq.${encodeURIComponent(args.id)}&collection=eq.${encodeURIComponent(args.collection)}`, 'PATCH', { value: args.value });
+    if (!rows?.length) {
+      const c = await sbReq('app_records', 'POST', [{ id: args.id, collection: args.collection, value: args.value }]);
+      return { id: args.id, value: args.value };
+    }
+    return { id: args.id, value: args.value };
+  }
+  if (action === 'records.delete') {
+    await sbReq(`app_records?id=eq.${encodeURIComponent(args.id)}&collection=eq.${encodeURIComponent(args.collection)}`, 'DELETE');
+    return { deleted: true };
+  }
+  return {};
+}
+function localHandle(action: string, args: any) {
+  const db = localDB(); const idem = localIdem();
+  if (action === 'records.list') return { records: (db[args.collection] || []).map((r: any) => ({ id: r.id, value: r.value })) };
+  if (action === 'records.create') {
+    if (args.idempotency_key && idem[args.idempotency_key]) return idem[args.idempotency_key];
+    const rec = { id: args.id || uid(), value: args.value || {} };
+    db[args.collection] = [...(db[args.collection] || []), rec]; localWrite(db);
+    if (args.idempotency_key) { idem[args.idempotency_key] = rec; try { localStorage.setItem(IDEM_KEY, JSON.stringify(idem)); } catch {} }
+    return rec;
+  }
+  if (action === 'records.replace' || action === 'records.put') {
+    db[args.collection] = (db[args.collection] || []).map((r: any) => r.id === args.id ? { id: args.id, value: args.value } : r);
+    if (!db[args.collection].some((r: any) => r.id === args.id)) db[args.collection].push({ id: args.id, value: args.value });
+    localWrite(db); return { id: args.id, value: args.value };
+  }
+  if (action === 'records.delete') {
+    db[args.collection] = (db[args.collection] || []).filter((r: any) => r.id !== args.id); localWrite(db); return { deleted: true };
+  }
+  return {};
+}
+const origFetch = window.fetch.bind(window);
+window.fetch = (async (input: any, init?: any) => {
+  const url = typeof input === 'string' ? input : input?.url || '';
+  if (url !== 'actions' && !String(url).endsWith('/actions')) return origFetch(input, init);
+  try {
+    const body = JSON.parse(init?.body || '{}');
+    const data = USE_SB ? await sbHandle(body.action, body.args || {}) : localHandle(body.action, body.args || {});
+    return new Response(JSON.stringify({ data }), { status: 200, headers: { 'content-type': 'application/json' } });
+  } catch (e) {
+    // Supabase down -> fall back to local so the shop never dies
+    try {
+      const body = JSON.parse(init?.body || '{}');
+      const data = localHandle(body.action, body.args || {});
+      return new Response(JSON.stringify({ data }), { status: 200, headers: { 'content-type': 'application/json' } });
+    } catch {
+      return new Response(JSON.stringify({ error: 'db-error' }), { status: 500, headers: { 'content-type': 'application/json' } });
+    }
+  }
+}) as any;
+
+createRoot(document.getElementById('root')!).render(<React.StrictMode><App /></React.StrictMode>);
