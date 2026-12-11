@@ -1,0 +1,24 @@
+-- Smart Tholi PRO — Supabase Schema (run once in SQL Editor)
+-- Table: app_records — one table holds ALL collections (products, orders, categories, coupons, ...)
+create table if not exists public.app_records (
+  id text primary key,
+  collection text not null,
+  value jsonb not null default '{}'::jsonb,
+  idempotency_key text unique,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists idx_app_records_collection on public.app_records(collection);
+create index if not exists idx_app_records_created on public.app_records(created_at desc);
+-- Auto-update updated_at
+create or replace function public.set_updated_at() returns trigger as $$
+begin new.updated_at = now(); return new; end; $$ language plpgsql;
+drop trigger if exists trg_app_records_updated on public.app_records;
+create trigger trg_app_records_updated before update on public.app_records for each row execute function public.set_updated_at();
+-- RLS: shop needs public read/write for orders + products (COD shop, no user auth yet).
+-- For PRODUCTION with admin-only writes, keep this ON and add an Edge Function / admin auth later.
+alter table public.app_records enable row level security;
+drop policy if exists "public all" on public.app_records;
+create policy "public all" on public.app_records for all using (true) with check (true);
+-- Optional: storage bucket for product images (run in Supabase > Storage > Create bucket 'product-images', public)
+-- insert into storage.buckets (id, name, public) values ('product-images','product-images', true) on conflict (id) do nothing;
